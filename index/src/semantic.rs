@@ -233,6 +233,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether `update` would change anything: a main transcript that is new, grew, shrank or is gone.
+    /// Checked first so an update with nothing to embed does not load the model (2026-11-29: the serve process
+    /// loaded it onto the GPU every 3 minutes whether or not a passage had changed).
+    pub fn needs_update(&self, files: &[(PathBuf, String, u64)]) -> bool {
+        let main: Vec<&(PathBuf, String, u64)> = files.iter().filter(|(p, s, _)| is_main(p, s)).collect();
+        if main.len() < self.meta.progress.len() {
+            return true;
+        }
+        let on_disk: std::collections::HashSet<String> = main.iter().map(|(p, _, _)| p.to_string_lossy().to_string()).collect();
+        if self.meta.progress.keys().any(|k| !on_disk.contains(k)) {
+            return true;
+        }
+        // Same test as update: a file without progress counts from offset 0, so an empty new file is no work.
+        main.iter().any(|(p, _, size)| *size != self.meta.progress.get(p.to_string_lossy().as_ref()).map_or(0, |pr| pr.offset))
+    }
+
     /// Brings the meaning index up to date with `files` (path, session, size).
     /// Only main transcripts are embedded (not subagents or workflows).
     /// `progress(done, total)` is called as passages are embedded.

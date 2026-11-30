@@ -51,6 +51,7 @@ use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::{Field, Schema, Value as _, FAST, INDEXED, STORED, STRING, TEXT};
 use tantivy::{doc, Index, IndexWriter, TantivyDocument, Term};
+use tantivy::merge_policy::{LogMergePolicy, NoMergePolicy};
 
 /// Bump when the schema or extraction rules change: the index is rebuilt.
 const FORMAT_VERSION: u32 = 1;
@@ -61,6 +62,21 @@ const MAX_TOOL_CHARS: usize = 8 * 1024;
 /// Files per commit during an update, so a long first build is resumable.
 const FILES_PER_BATCH: usize = 400;
 const WRITER_MEMORY: usize = 1_000_000_000;
+/// Index segments kept at most; past this an update merges the smallest together first (2026-11-29).
+///
+/// WHY (Arthur, 2026-11-29: "taking up a LOT of cpu/ram ... a leak"): every 3-minute update committed and then
+/// dropped its writer, and dropping a tantivy writer throws away the merges its commit started. Since 2026-10-09
+/// no segment was ever merged: 74,966 segments of about 28 entries each, 453,650 files and 5.4 GB on disk. The
+/// serve process held all of them open (912k handles, 6 to 9 GB of memory), each update reopened them all
+/// (1.2M handles), the merge policy started one merge of every small segment at once on each commit only for it
+/// to be discarded (one to two cores around the clock), and tantivy re-read the 8.6 MB meta.json twice a second.
+const MAX_SEGMENTS: usize = 48;
+/// Segments per merge while working down a backlog, so no single merge opens tens of thousands at once.
+const MERGE_CHUNK: usize = 400;
+/// Work above this uses every indexing thread (a first build). Less uses one thread and so adds one segment per
+/// commit instead of up to eight.
+const BIG_UPDATE_BYTES: u64 = 256 << 20;
+const SMALL_WRITER_MEMORY: usize = 128 << 20;
 /// Hits considered before grouping by session.
 const MAX_HITS: usize = 20_000;
 
@@ -443,19 +459,45 @@ fn index_file(writer: &IndexWriter, f: &Fields, path: &Path, session: &str, from
     Ok((offset, added))
 }
 
+/// Merges the smallest segments together, MERGE_CHUNK at a time, until at most MAX_SEGMENTS remain.
+/// Returns (merges done, the error that stopped it early if any). The automatic merge policy is off while it
+/// runs: otherwise the first merge to finish would start one merge of every remaining small segment at once.
+/// A failed merge stops the compaction but not the update, so a bad segment cannot fail every update forever.
+fn compact(writer: &mut IndexWriter, index: &Index) -> (usize, Option<String>) {
+    let mut merges = 0usize;
+    let mut error = None;
+    loop {
+        let mut metas = match index.searchable_segment_metas() {
+            Ok(m) => m,
+            Err(e) => { error = Some(format!("{e:#}")); break; }
+        };
+        if metas.len() <= MAX_SEGMENTS {
+            break;
+        }
+        if merges == 0 {
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+        }
+        metas.sort_by_key(|m| m.num_docs());
+        // n segments merged into one removes n - 1, so the last merge stops right at MAX_SEGMENTS.
+        let n = MERGE_CHUNK.min(metas.len() - MAX_SEGMENTS + 1).max(2);
+        let ids: Vec<tantivy::index::SegmentId> = metas.iter().take(n).map(|m| m.id()).collect();
+        match writer.merge(&ids).wait() {
+            Ok(_) => merges += 1,
+            Err(e) => { error = Some(format!("{e:#}")); break; }
+        }
+    }
+    if merges > 0 || error.is_some() {
+        writer.set_merge_policy(Box::new(LogMergePolicy::default()));
+    }
+    (merges, error)
+}
+
 fn update() -> Result<Value> {
     let started = Instant::now();
     let dir = index_dir();
     fs::create_dir_all(&dir)?;
     let mut state = load_state(&dir);
     let (index, f) = open_index(&dir, &mut state)?;
-    let mut writer: IndexWriter = match index.writer(WRITER_MEMORY) {
-        Ok(w) => w,
-        Err(tantivy::TantivyError::LockFailure(..)) => {
-            return Ok(json!({ "ok": true, "busy": true, "note": "another update is running" }));
-        }
-        Err(e) => return Err(e.into()),
-    };
 
     let mut files = transcripts(&claude_dir().join("projects"));
     files.extend(codex_transcripts(&codex_dir().join("sessions")));
@@ -463,26 +505,48 @@ fn update() -> Result<Value> {
     files.extend(codex_transcripts(&codex_dir().join("archived_sessions")));
     let on_disk: std::collections::HashSet<String> = files.iter().map(|(p, _, _)| p.to_string_lossy().to_string()).collect();
 
-    // Removed transcripts lose their entries.
+    // Removed transcripts lose their entries (deleted below, once the writer is open).
     let gone: Vec<String> = state.files.keys().filter(|k| !on_disk.contains(*k)).cloned().collect();
-    for k in &gone {
-        writer.delete_term(Term::from_field_text(f.file, k));
-        state.files.remove(k);
-    }
 
-    // Work: files that grew, new files, and files that shrank (rewritten).
+    // Work: files that grew, new files, and files that shrank (rewritten; their old entries are deleted below).
     let mut work: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut shrank: Vec<String> = Vec::new();
     for (p, session, size) in files {
         let key = p.to_string_lossy().to_string();
         let done = state.files.get(&key).map(|s| s.offset).unwrap_or(0);
         if size < done {
-            writer.delete_term(Term::from_field_text(f.file, &key));
+            shrank.push(key);
             work.push((p, session, 0));
         } else if size > done {
             work.push((p, session, done));
         }
     }
     let total_bytes: u64 = work.iter().map(|(p, _, from)| fs::metadata(p).map(|m| m.len().saturating_sub(*from)).unwrap_or(0)).sum();
+
+    // The writer opens once the work is known: a usual 3-minute update (a few live transcripts) gets one indexing
+    // thread, so it adds one segment per commit; a first build gets them all.
+    let opened = if total_bytes > BIG_UPDATE_BYTES {
+        index.writer(WRITER_MEMORY)
+    } else {
+        index.writer_with_num_threads(1, SMALL_WRITER_MEMORY)
+    };
+    let mut writer: IndexWriter = match opened {
+        Ok(w) => w,
+        Err(tantivy::TantivyError::LockFailure(..)) => {
+            return Ok(json!({ "ok": true, "busy": true, "note": "another update is running" }));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let segments_before = index.searchable_segment_ids().map(|v| v.len()).unwrap_or(0);
+    let (merges, merge_error) = compact(&mut writer, &index);
+
+    for k in &gone {
+        writer.delete_term(Term::from_field_text(f.file, k));
+        state.files.remove(k);
+    }
+    for k in &shrank {
+        writer.delete_term(Term::from_field_text(f.file, k));
+    }
 
     let added = AtomicU64::new(0);
     let mut errors = 0usize;
@@ -510,7 +574,10 @@ fn update() -> Result<Value> {
     if work.is_empty() && gone.is_empty() {
         save_state(&dir, &state)?;
     }
-    drop(writer);
+    // Let the merges the commits started finish. Dropping the writer here (as before 2026-11-29) killed them, so
+    // segments were never merged; see MAX_SEGMENTS.
+    let merge_wait = writer.wait_merging_threads().err().map(|e| format!("{e:#}"));
+    let segments = index.searchable_segment_ids().map(|v| v.len()).unwrap_or(0);
 
     Ok(json!({
         "ok": true,
@@ -519,6 +586,10 @@ fn update() -> Result<Value> {
         "bytes_read": total_bytes,
         "blocks_added": added.load(Ordering::Relaxed),
         "errors": errors,
+        "segments_before": segments_before,
+        "segments": segments,
+        "compaction_merges": merges,
+        "merge_error": merge_error.or(merge_wait),
         "elapsed_ms": started.elapsed().as_millis() as u64,
     }))
 }
@@ -955,6 +1026,9 @@ fn serve() -> Result<()> {
         });
     }
     let updating = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The model the updates embed with, kept from one update to the next while there is work and released by the
+    // first update that finds nothing to embed (2026-11-29: it was loaded onto the GPU afresh every 3 minutes).
+    let update_model: Arc<Mutex<Option<(fastembed::TextEmbedding, &'static str)>>> = Arc::new(Mutex::new(None));
     let mut s = Searchers { index: Searchers::open_index(), store: store.clone(), embedder };
     say(json!({ "ev": "ready", "passages": store.read().unwrap().len() }));
 
@@ -987,6 +1061,7 @@ fn serve() -> Result<()> {
                 say(json!({ "id": id, "ok": true, "started": true }));
                 let store = store.clone();
                 let updating = updating.clone();
+                let update_model = update_model.clone();
                 std::thread::spawn(move || {
                     let say = |v: Value| {
                         let mut out = std::io::stdout().lock();
@@ -996,14 +1071,26 @@ fn serve() -> Result<()> {
                     let keyword = update().unwrap_or_else(|e| json!({ "ok": false, "error": format!("{e:#}") }));
                     say(json!({ "ev": "keyword", "result": keyword }));
                     let sem = (|| -> Result<Value> {
+                        let files = all_transcripts();
+                        if !store.read().unwrap().needs_update(&files) {
+                            // Nothing new to embed: no model, no copy of the store, and the kept model is let go.
+                            *update_model.lock().unwrap() = None;
+                            let n = store.read().unwrap().len();
+                            return Ok(json!({ "ok": true, "added": 0, "files_reset": 0, "passages": n, "device": Value::Null, "elapsed_ms": 0, "idle": true }));
+                        }
                         // Copy the store, embed into the copy, then swap it in, so
                         // searches keep running on the old one during a long build.
                         let mut work = semantic::Store::open();
-                        say(json!({ "ev": "semantic", "stage": "loading" }));
-                        let (mut model, device) = semantic::load_model(false)?;
+                        let mut slot = update_model.lock().unwrap();
+                        if slot.is_none() {
+                            say(json!({ "ev": "semantic", "stage": "loading" }));
+                            *slot = Some(semantic::load_model(false)?);
+                        }
+                        let (model, device) = slot.as_mut().expect("loaded above");
+                        let device: &'static str = *device;
                         let started = Instant::now();
                         let mut last = Instant::now();
-                        let (added, reset) = work.update(&mut model, &all_transcripts(), |done, total| {
+                        let (added, reset) = work.update(model, &files, |done, total| {
                             if last.elapsed().as_millis() > 700 || done == total {
                                 last = Instant::now();
                                 say(json!({ "ev": "semantic", "stage": "embedding", "done": done, "total": total, "device": device }));
@@ -1162,5 +1249,61 @@ mod codex_tests {
         assert_eq!(extract_any(&call), vec![("tool".to_string(), "shell {\"cmd\":\"ls\"}".to_string())]);
         let meta: Value = serde_json::from_str(r#"{"type":"session_meta","payload":{"id":"x"}}"#).unwrap();
         assert!(extract_any(&meta).is_empty());
+    }
+}
+
+/// 2026-11-29: the index had 74,966 never-merged segments (see MAX_SEGMENTS). A backlog of tiny segments is merged
+/// down to the cap with every entry kept, and the writer's merges are waited for instead of being thrown away.
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+
+    fn tiny_segments(n: usize) -> (Index, Fields) {
+        let (schema, f) = schema();
+        let index = Index::create_in_ram(schema);
+        let mut w: IndexWriter = index.writer_with_num_threads(1, SMALL_WRITER_MEMORY).unwrap();
+        w.set_merge_policy(Box::new(NoMergePolicy));
+        for i in 0..n {
+            w.add_document(doc!(f.text => format!("block {i}"), f.session => "s", f.file => "a.jsonl", f.offset => i as u64, f.kind => "prompt", f.ts => "")).unwrap();
+            w.commit().unwrap();
+        }
+        w.wait_merging_threads().unwrap();
+        (index, f)
+    }
+
+    #[test]
+    fn a_backlog_of_tiny_segments_is_merged_down_to_the_cap_and_keeps_every_entry() {
+        let n = MAX_SEGMENTS * 4 + 7;
+        let (index, _) = tiny_segments(n);
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), n);
+        let mut w: IndexWriter = index.writer_with_num_threads(1, SMALL_WRITER_MEMORY).unwrap();
+        let (merges, error) = compact(&mut w, &index);
+        assert!(error.is_none(), "{error:?}");
+        assert!(merges >= 1);
+        w.wait_merging_threads().unwrap();
+        let left = index.searchable_segment_ids().unwrap().len();
+        assert!(left <= MAX_SEGMENTS, "{left} segments left");
+        let reader = index.reader().unwrap();
+        reader.reload().unwrap();
+        assert_eq!(reader.searcher().num_docs(), n as u64);
+    }
+
+    #[test]
+    fn an_index_under_the_cap_is_left_alone() {
+        let (index, _) = tiny_segments(5);
+        let mut w: IndexWriter = index.writer_with_num_threads(1, SMALL_WRITER_MEMORY).unwrap();
+        assert_eq!(compact(&mut w, &index), (0, None));
+        w.wait_merging_threads().unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn update_waits_for_its_merges_instead_of_dropping_the_writer() {
+        let src = include_str!("main.rs");
+        let body = &src[src.find("fn update() -> Result<Value>").unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        assert!(body.contains("writer.wait_merging_threads()"));
+        assert!(!body.contains("drop(writer)"));
+        assert!(body.contains("compact(&mut writer, &index)"));
     }
 }
