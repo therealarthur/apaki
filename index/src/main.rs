@@ -519,6 +519,40 @@ fn compact(writer: &mut IndexWriter, index: &Index) -> (usize, Option<String>) {
     (merges, error)
 }
 
+/// How old a segment file nothing owns must be before sweep_leftovers removes it: anything a merge is still
+/// writing is newer than this.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Deletes segment files that no segment in meta.json owns, and tantivy's stray temp files, once they are older
+/// than LEFTOVER_AGE. Returns (files, bytes) removed. A file another process still has mapped may refuse; it is
+/// tried again next time.
+///
+/// WHY (2026-11-29): after the 74,966-segment index was merged down, 73 files (3.5 GB) belonged to no segment:
+/// output of the merges the old update threw away, written by a writer that was then killed. Tantivy's own clean-up
+/// only removes files its current writer registered, so these would never go.
+fn sweep_leftovers(dir: &Path, index: &Index) -> (usize, u64) {
+    let Ok(metas) = index.searchable_segment_metas() else { return (0, 0) };
+    let live: std::collections::HashSet<String> = metas.iter().map(|m| m.id().uuid_string()).collect();
+    let mut removed = (0usize, 0u64);
+    let Ok(rd) = fs::read_dir(dir) else { return removed };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let stem = name.split('.').next().unwrap_or("");
+        let segment_file = stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()) && !live.contains(stem);
+        let temp_file = name.starts_with(".tmp");
+        if !(segment_file || temp_file) {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let old = md.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LEFTOVER_AGE);
+        if md.is_file() && old && fs::remove_file(e.path()).is_ok() {
+            removed.0 += 1;
+            removed.1 += md.len();
+        }
+    }
+    removed
+}
+
 fn update() -> Result<Value> {
     let started = Instant::now();
     let dir = index_dir();
@@ -605,6 +639,7 @@ fn update() -> Result<Value> {
     // segments were never merged; see MAX_SEGMENTS.
     let merge_wait = writer.wait_merging_threads().err().map(|e| format!("{e:#}"));
     let segments = index.searchable_segment_ids().map(|v| v.len()).unwrap_or(0);
+    let (swept_files, swept_bytes) = sweep_leftovers(&dir, &index);
 
     Ok(json!({
         "ok": true,
@@ -617,6 +652,8 @@ fn update() -> Result<Value> {
         "segments": segments,
         "compaction_merges": merges,
         "merge_error": merge_error.or(merge_wait),
+        "leftovers_removed": swept_files,
+        "leftover_bytes_removed": swept_bytes,
         "elapsed_ms": started.elapsed().as_millis() as u64,
     }))
 }
@@ -1322,6 +1359,46 @@ mod segment_tests {
         assert_eq!(compact(&mut w, &index), (0, None));
         w.wait_merging_threads().unwrap();
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn leftover_segment_files_go_once_old_and_live_ones_stay() {
+        let dir = std::env::temp_dir().join(format!("latch-index-sweep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (schema, f) = schema();
+        let index = Index::create_in_dir(&dir, schema).unwrap();
+        let mut w: IndexWriter = index.writer_with_num_threads(1, SMALL_WRITER_MEMORY).unwrap();
+        w.add_document(doc!(f.text => "kept", f.session => "s", f.file => "a.jsonl", f.offset => 0u64, f.kind => "prompt", f.ts => "")).unwrap();
+        w.commit().unwrap();
+        w.wait_merging_threads().unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        let old_orphan = dir.join("0123456789abcdef0123456789abcdef.store");
+        let new_orphan = dir.join("fedcba9876543210fedcba9876543210.idx");
+        let note = dir.join("_WHY_THIS_IS_HERE.md");
+        for p in [&old_orphan, &new_orphan, &note] {
+            fs::write(p, b"x").unwrap();
+        }
+        for p in [&old_orphan, &note] {
+            File::options().write(true).open(p).unwrap().set_modified(two_hours_ago).unwrap();
+        }
+        // Live segment files look old too: they must stay because meta.json owns them.
+        let live: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().split('.').next().unwrap().len() == 32 && *p != old_orphan && *p != new_orphan)
+            .collect();
+        assert!(!live.is_empty());
+        for p in &live {
+            File::options().write(true).open(p).unwrap().set_modified(two_hours_ago).unwrap();
+        }
+        assert_eq!(sweep_leftovers(&dir, &index), (1, 1));
+        assert!(!old_orphan.exists());
+        assert!(new_orphan.exists() && note.exists());
+        assert!(live.iter().all(|p| p.exists()));
+        let reader = index.reader().unwrap();
+        assert_eq!(reader.searcher().num_docs(), 1);
+        drop(reader);
+        drop(index);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
