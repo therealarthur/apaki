@@ -479,43 +479,43 @@ fn index_file(writer: &IndexWriter, f: &Fields, path: &Path, session: &str, from
 /// runs: otherwise the first merge to finish would start one merge of every remaining small segment at once.
 /// A failed merge stops the compaction but not the update, so a bad segment cannot fail every update forever.
 fn compact(writer: &mut IndexWriter, index: &Index) -> (usize, Option<String>) {
+    // The segment list is read once and then kept here, from each merge's result. Reading meta.json again would
+    // not do: a merge ends by replacing meta.json, which Windows refuses while another process reads it for a
+    // moment (the server re-reads it twice a second), and then the merge has happened in memory while the file
+    // still lists the old segments. Retrying those failed with "segments that are not all uncommitted or
+    // committed" (first live run, 2026-11-29).
+    let mut metas = match index.searchable_segment_metas() {
+        Ok(m) => m,
+        Err(e) => return (0, Some(format!("{e:#}"))),
+    };
+    if metas.len() <= MAX_SEGMENTS {
+        return (0, None);
+    }
+    writer.set_merge_policy(Box::new(NoMergePolicy));
     let mut merges = 0usize;
+    let mut failures = 0usize;
     let mut error = None;
-    loop {
-        let mut metas = match index.searchable_segment_metas() {
-            Ok(m) => m,
-            Err(e) => { error = Some(format!("{e:#}")); break; }
-        };
-        if metas.len() <= MAX_SEGMENTS {
-            break;
-        }
-        if merges == 0 {
-            writer.set_merge_policy(Box::new(NoMergePolicy));
-        }
+    while metas.len() > MAX_SEGMENTS && failures < 5 {
         metas.sort_by_key(|m| m.num_docs());
         // n segments merged into one removes n - 1, so the last merge stops right at MAX_SEGMENTS.
         let n = MERGE_CHUNK.min(metas.len() - MAX_SEGMENTS + 1).max(2);
-        let ids: Vec<tantivy::index::SegmentId> = metas.iter().take(n).map(|m| m.id()).collect();
-        // A merge ends by replacing meta.json, which Windows refuses while another reader has it open for a moment
-        // (the serve process's reader checks it twice a second), so a refused merge is tried again before giving up.
-        let mut last = None;
-        for attempt in 0..4 {
-            match writer.merge(&ids).wait() {
-                Ok(_) => { last = None; break; }
-                Err(e) => {
-                    last = Some(format!("{e:#}"));
-                    std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
-                }
+        let chunk: Vec<tantivy::index::SegmentMeta> = metas.drain(..n).collect();
+        let ids: Vec<tantivy::index::SegmentId> = chunk.iter().map(|m| m.id()).collect();
+        match writer.merge(&ids).wait() {
+            Ok(merged) => {
+                metas.extend(merged);
+                merges += 1;
+            }
+            Err(e) => {
+                // Whether it merged in memory is unknown, so this chunk is left to the merge policy and the next
+                // chunk is other segments.
+                failures += 1;
+                error = Some(format!("{e:#}"));
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
-        match last {
-            None => merges += 1,
-            Some(e) => { error = Some(e); break; }
-        }
     }
-    if merges > 0 || error.is_some() {
-        writer.set_merge_policy(Box::new(LogMergePolicy::default()));
-    }
+    writer.set_merge_policy(Box::new(LogMergePolicy::default()));
     (merges, error)
 }
 
