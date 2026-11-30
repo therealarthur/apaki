@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -160,8 +160,23 @@ fn load_state(dir: &Path) -> State {
 fn save_state(dir: &Path, state: &State) -> Result<()> {
     let tmp = dir.join("latch-state.json.tmp");
     fs::write(&tmp, serde_json::to_vec(state)?)?;
-    fs::rename(&tmp, state_path(dir))?;
+    rename_retrying(&tmp, &state_path(dir))?;
     Ok(())
+}
+
+/// fs::rename, tried again for about two seconds when Windows refuses it: replacing a file fails with "Access is
+/// denied" while another process (Defender scanning it, a search reading it) has it open for a moment (2026-11-29).
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
 
 fn codex_dir() -> PathBuf {
@@ -481,9 +496,21 @@ fn compact(writer: &mut IndexWriter, index: &Index) -> (usize, Option<String>) {
         // n segments merged into one removes n - 1, so the last merge stops right at MAX_SEGMENTS.
         let n = MERGE_CHUNK.min(metas.len() - MAX_SEGMENTS + 1).max(2);
         let ids: Vec<tantivy::index::SegmentId> = metas.iter().take(n).map(|m| m.id()).collect();
-        match writer.merge(&ids).wait() {
-            Ok(_) => merges += 1,
-            Err(e) => { error = Some(format!("{e:#}")); break; }
+        // A merge ends by replacing meta.json, which Windows refuses while another reader has it open for a moment
+        // (the serve process's reader checks it twice a second), so a refused merge is tried again before giving up.
+        let mut last = None;
+        for attempt in 0..4 {
+            match writer.merge(&ids).wait() {
+                Ok(_) => { last = None; break; }
+                Err(e) => {
+                    last = Some(format!("{e:#}"));
+                    std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+                }
+            }
+        }
+        match last {
+            None => merges += 1,
+            Some(e) => { error = Some(e); break; }
         }
     }
     if merges > 0 || error.is_some() {
@@ -497,7 +524,7 @@ fn update() -> Result<Value> {
     let dir = index_dir();
     fs::create_dir_all(&dir)?;
     let mut state = load_state(&dir);
-    let (index, f) = open_index(&dir, &mut state)?;
+    let (index, f) = open_index(&dir, &mut state).context("opening the index")?;
 
     let mut files = transcripts(&claude_dir().join("projects"));
     files.extend(codex_transcripts(&codex_dir().join("sessions")));
@@ -535,7 +562,7 @@ fn update() -> Result<Value> {
         Err(tantivy::TantivyError::LockFailure(..)) => {
             return Ok(json!({ "ok": true, "busy": true, "note": "another update is running" }));
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(anyhow::Error::from(e).context("opening the index writer")),
     };
     let segments_before = index.searchable_segment_ids().map(|v| v.len()).unwrap_or(0);
     let (merges, merge_error) = compact(&mut writer, &index);
@@ -564,15 +591,15 @@ fn update() -> Result<Value> {
                 Err(_) => errors += 1,
             }
         }
-        writer.commit()?;
-        save_state(&dir, &state)?;
+        writer.commit().context("committing new entries")?;
+        save_state(&dir, &state).context("saving latch-state.json")?;
     }
     if work.is_empty() && !gone.is_empty() {
-        writer.commit()?;
-        save_state(&dir, &state)?;
+        writer.commit().context("committing removals")?;
+        save_state(&dir, &state).context("saving latch-state.json")?;
     }
     if work.is_empty() && gone.is_empty() {
-        save_state(&dir, &state)?;
+        save_state(&dir, &state).context("saving latch-state.json")?;
     }
     // Let the merges the commits started finish. Dropping the writer here (as before 2026-11-29) killed them, so
     // segments were never merged; see MAX_SEGMENTS.
